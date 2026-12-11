@@ -21,6 +21,7 @@ async function main() {
     console.log('\n📱 Instagram Direct Messages Listener\n');
     
     const ig = new IgApiClient();
+    ig.state.generateDevice(username);
     
     // Try to load saved session
     const sessionFile = path.join(__dirname, '../.session');
