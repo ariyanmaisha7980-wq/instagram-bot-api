@@ -1,103 +1,18 @@
 "use strict";
-/**
- * Railway wrapper for instagram-bot-api fork.
- *
- * The library's password login uses the legacy
- * /api/v1/accounts/login/ endpoint, which Instagram now answers
- * with 404. So this wrapper does NOT password-login. It loads a
- * mobile session created by the laptop login script and passed
- * through the MOBILE_SESSION_JSON Railway variable, injects it
- * into the library state, then connects MQTT realtime.
- *
- * Without a session it stays alive serving /health and logs what
- * is missing, instead of crash-looping login attempts.
- */
+const fs = require("fs");
 const http = require("http");
+const path = require("path");
+const zlib = require("zlib");
 const { IgApiClient, RealtimeClient } = require("./dist/index");
-
 const port = Number(process.env.PORT || 3000);
-let status = { ok: true, mqtt: "waiting-for-session", username: null, error: null };
-
-http.createServer((req, res) => {
-  res.writeHead(200, { "content-type": "application/json" });
-  res.end(JSON.stringify(status));
-}).listen(port, () => console.log(`[bot] health on :${port}`));
-
-function parseSession() {
-  const raw = process.env.MOBILE_SESSION_JSON || process.env.SESSION_JSON;
-  if (!raw) return null;
-  return JSON.parse(raw);
-}
-
-async function main() {
-  const session = parseSession();
-  if (!session) {
-    console.log("[bot] No MOBILE_SESSION_JSON variable set.");
-    console.log("[bot] Create a session with the laptop login script,");
-    console.log("[bot] then set MOBILE_SESSION_JSON in Railway Variables.");
-    console.log("[bot] Staying alive on /health. No login attempts made.");
-    return;
-  }
-
-  const ig = new IgApiClient();
-  const username = session.username || process.env.IG_USERNAME || "instagram";
-  ig.state.generateDevice(username);
-
-  if (Array.isArray(session.cookies)) {
-    for (const c of session.cookies) {
-      if (!c || !c.key || c.value == null) continue;
-      try {
-        ig.state.cookieJar.setCookieSync(
-          `${c.key}=${c.value}; Domain=.instagram.com; Path=/`,
-          "https://i.instagram.com/"
-        );
-      } catch (_) { /* ignore bad cookie */ }
-    }
-  }
-  if (session.authorization) ig.state.authorization = session.authorization;
-  if (session.device) {
-    if (session.device.deviceId) ig.state.deviceId = session.device.deviceId;
-    if (session.device.uuid) ig.state.uuid = session.device.uuid;
-    if (session.device.phoneId) ig.state.phoneId = session.device.phoneId;
-  }
-  if (typeof ig.state.updateAuthorization === "function") {
-    ig.state.updateAuthorization();
-  }
-
-  status.username = username;
-  console.log(`[bot] Session loaded for @${username}, connecting MQTT...`);
-  status.mqtt = "connecting";
-
-  const realtime = new RealtimeClient(ig);
-  realtime.on("connected", () => {
-    status.mqtt = "connected";
-    console.log("[bot] MQTT connected");
-  });
-  realtime.on("message", (payload) => {
-    const msg = (payload && payload.message) || {};
-    console.log(`[bot] message thread=${msg.thread_id || "?"} text=${String(msg.text || msg.body || "").slice(0, 80)}`);
-  });
-  realtime.on("receive", (topic, messages) => {
-    console.log(`[bot] receive topic=${topic} count=${Array.isArray(messages) ? messages.length : 1}`);
-  });
-  realtime.on("error", (err) => {
-    status.mqtt = "error";
-    status.error = String((err && err.message) || err);
-    console.error("[bot] MQTT error:", status.error);
-  });
-
-  if (typeof realtime.startRealTimeListener === "function") {
-    await realtime.startRealTimeListener();
-  } else {
-    await realtime.connect({ graphQlSubs: ["ig_sub_direct"], irisData: null });
-  }
-  status.mqtt = "connected";
-  console.log("[bot] Realtime listener active, waiting for messages");
-}
-
-main().catch((err) => {
-  status.mqtt = "error";
-  status.error = String((err && err.message) || err);
-  console.error("[bot] Failed:", status.error);
-  console.error("[bot] Staying alive on /health, no retry loop.");
-});
+const sessionFile = process.env.SESSION_FILE || path.join(__dirname, "data", "mobile-session.json");
+const bundleUrl = process.env.LOGIN_BUNDLE_URL || "https://muse.ai/files/1348101028394048/2398532867558570/hp28bq3uu5dtef94g037cej8/insta-bot-mqtt-login.zip";
+let status = { ok: true, mqtt: "starting", username: null, error: null, sessionSaved: false };
+http.createServer((req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(status)); }).listen(port, () => console.log(`[bot] health on :${port}`));
+function saveSession(session) { fs.mkdirSync(path.dirname(sessionFile), { recursive: true }); fs.writeFileSync(sessionFile, JSON.stringify(session, null, 2), { mode: 0o600 }); status.sessionSaved = true; console.log(`[bot] session saved to ${sessionFile}`); }
+function loadSavedSession() { try { if (fs.existsSync(sessionFile)) { const session = JSON.parse(fs.readFileSync(sessionFile, "utf8")); console.log("[bot] loaded saved session file"); status.sessionSaved = true; return session; } } catch (e) { console.error("[bot] saved session unreadable:", e.message); } return null; }
+function extractZip(buffer, destDir) { let eocd = -1; for (let i = buffer.length - 22; i >= 0; i--) { if (buffer.readUInt32LE(i) === 0x06054b50) { eocd = i; break; } } if (eocd < 0) throw new Error("login bundle is not a zip"); const count = buffer.readUInt16LE(eocd + 10); let offset = buffer.readUInt32LE(eocd + 16); for (let n = 0; n < count; n++) { if (buffer.readUInt32LE(offset) !== 0x02014b50) break; const method = buffer.readUInt16LE(offset + 10); const compressedSize = buffer.readUInt32LE(offset + 20); const nameLen = buffer.readUInt16LE(offset + 28); const extraLen = buffer.readUInt16LE(offset + 30); const commentLen = buffer.readUInt16LE(offset + 32); const localOffset = buffer.readUInt32LE(offset + 42); const name = buffer.toString("utf8", offset + 46, offset + 46 + nameLen); offset += 46 + nameLen + extraLen + commentLen; if (name.endsWith("/")) continue; const localNameLen = buffer.readUInt16LE(localOffset + 26); const localExtraLen = buffer.readUInt16LE(localOffset + 28); const dataStart = localOffset + 30 + localNameLen + localExtraLen; const compressed = buffer.subarray(dataStart, dataStart + compressedSize); const data = method === 8 ? zlib.inflateRawSync(compressed) : Buffer.from(compressed); const dest = path.join(destDir, name); if (!dest.startsWith(destDir)) continue; fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.writeFileSync(dest, data); } }
+async function loginWithUsernamePassword(username, password) { console.log("[bot] downloading CAA mobile login bundle..."); const res = await fetch(bundleUrl); if (!res.ok) throw new Error(`login bundle download failed HTTP ${res.status}`); const buffer = Buffer.from(await res.arrayBuffer()); const bundleDir = path.join(__dirname, ".login-bundle"); extractZip(buffer, bundleDir); const libDir = path.join(bundleDir, "insta-bot-mqtt-login", "src", "lib"); const { loadOrCreateFingerprint } = require(path.join(libDir, "device.js")); const { mobileLogin, normalizeLoginIdentifier, mobileHttpsFetch } = require(path.join(libDir, "mobileSession.js")); const deviceDir = path.join(path.dirname(sessionFile), "device-mobile"); const device = loadOrCreateFingerprint(deviceDir); console.log(`[bot] CAA mobile login as ${username} (one attempt)...`); return mobileLogin({ identifier: normalizeLoginIdentifier(username), password, device, fetch: mobileHttpsFetch, sessionFile, promptTwoFactor: async () => { throw new Error("Two-factor required. Login on laptop and set MOBILE_SESSION_JSON."); } }); }
+async function getSession() { const saved = loadSavedSession(); if (saved) return saved; if (process.env.MOBILE_SESSION_JSON) { const session = JSON.parse(process.env.MOBILE_SESSION_JSON); saveSession(session); return session; } const username = process.env.INSTAGRAM_USERNAME || process.env.IG_USERNAME; const password = process.env.INSTAGRAM_PASSWORD || process.env.IG_PASSWORD; if (username && password) { const session = await loginWithUsernamePassword(username, password); saveSession(session); return session; } return null; }
+async function main() { const session = await getSession(); if (!session) { status.mqtt = "waiting-for-session"; console.log("[bot] No session and no INSTAGRAM_USERNAME/PASSWORD. Staying alive on /health."); return; } const ig = new IgApiClient(); const username = session.username || process.env.INSTAGRAM_USERNAME || "instagram"; ig.state.generateDevice(username); if (Array.isArray(session.cookies)) { for (const c of session.cookies) { if (!c || !c.key || c.value == null) continue; try { ig.state.cookieJar.setCookieSync(`${c.key}=${c.value}; Domain=.instagram.com; Path=/`, "https://i.instagram.com/"); } catch (_) {} } } if (session.authorization) ig.state.authorization = session.authorization; if (session.device) { if (session.device.deviceId) ig.state.deviceId = session.device.deviceId; if (session.device.uuid) ig.state.uuid = session.device.uuid; if (session.device.phoneId) ig.state.phoneId = session.device.phoneId; } if (typeof ig.state.updateAuthorization === "function") ig.state.updateAuthorization(); status.username = username; status.mqtt = "connecting"; console.log(`[bot] session ready for @${username}, connecting MQTT...`); const realtime = new RealtimeClient(ig); realtime.on("connected", () => { status.mqtt = "connected"; console.log("[bot] MQTT connected"); }); realtime.on("message", (payload) => { const msg = (payload && payload.message) || {}; console.log(`[bot] message thread=${msg.thread_id || "?"} text=${String(msg.text || msg.body || "").slice(0, 80)}`); }); realtime.on("receive", (topic, messages) => { console.log(`[bot] receive topic=${topic} count=${Array.isArray(messages) ? messages.length : 1}`); }); realtime.on("error", (err) => { status.mqtt = "error"; status.error = String((err && err.message) || err); console.error("[bot] MQTT error:", status.error); }); if (typeof realtime.startRealTimeListener === "function") { await realtime.startRealTimeListener(); } else { await realtime.connect({ graphQlSubs: ["ig_sub_direct"], irisData: null }); } status.mqtt = "connected"; console.log("[bot] realtime listener active, waiting for messages"); }
+main().catch((err) => { status.mqtt = "error"; status.error = String((err && err.message) || err); console.error("[bot] Failed:", status.error); console.error("[bot] Staying alive on /health. No login retry loop."); });
